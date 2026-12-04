@@ -16,6 +16,9 @@ communication labels, not new crates or wire formats. See
 - [Architecture and subsystem names](docs/architecture.md): product names, system context, layered runtime view and message/discovery sequences.
 - [Jan](docs/jan.md): networking engine, signed discovery record, bounds and privacy invariants.
 - [Call stacks and request paths](docs/call-stacks.md): function-level call chains for every service, with diagram notes and current-versus-target status.
+  Design-only diagrams from the LLD: [JNI bridge crossing](docs/call-stacks.md#22-jni-bridge-crossing),
+  [private network join](docs/call-stacks.md#23-private-network-join) and
+  [admin permission grant](docs/call-stacks.md#24-admin-permission-grant).
 - [Ownership](docs/ownership.md): one owner per concept and dependency direction.
 - [Protocol](docs/protocol.md): packet layout, capability negotiation and wire evolution.
 - [LLD](docs/lld.md): smart routing, congestion control, battery-aware priority, router roles, public/private networks with authN/authZ, headless devices, device profiles, and the minimal-Kotlin JNI bridge.

@@ -27,6 +27,9 @@ reviewed `master` snapshot, not what a user can already tap in the APK.
   export needed to reach them is still an open issue.
 - **Current, dormant** - the functions and service exist, but no production
   caller starts or drives them yet.
+- **Design only** - the path is specified in [lld.md](lld.md) but no code
+  implements it yet. Names in these diagrams are the LLD's design names, not
+  existing functions.
 
 No diagram here claims that a device path has been validated. Real-device
 evidence is tracked separately.
@@ -55,6 +58,9 @@ evidence is tracked separately.
 | McMohan map | aoheyra Rust | `MapService::set_self`, `set_location`, `observe_directory_entry`, `snapshot`, `topology` | Current Rust, no FFI |
 | Public channels | aoMesh + aoheyra | `ChannelService::join`, `receive`, `envelope` | Current Rust, no FFI |
 | Diagnostics | aoheyra Rust | `DiagnosticLog::record`, `DiagnosticsBundle::new`, `to_archive` | Current Rust, no FFI |
+| JNI bridge crossing | aoheyra Android + Rust | `native_poll`, `RuntimeCommand`, `RuntimeEvent`, `StateFlow<RuntimeState>` | Design only (lld.md section 6) |
+| Private network join | Jan + Vent | private-flag beacon, credential check, admin-signed membership grant | Design only (lld.md section 5) |
+| Admin permission grant | Vent + Jan | membership grant with `forward`, `receive`, `relay`, `join`, `leave`, `admin` | Design only (lld.md section 5.3) |
 
 ---
 
@@ -830,7 +836,132 @@ before any of the dotted UI hops in this document become real.
 
 ---
 
+## 22. JNI bridge crossing
+
+**Status: Design only**  
+Source: [lld.md](lld.md) section 6. Today the boundary is the UniFFI object in
+section 4; this diagram is the minimal-Kotlin bridge the LLD specifies.
+
+```mermaid
+sequenceDiagram
+    participant UI as Compose UI
+    participant K as Kotlin main Looper
+    participant B as extern C bridge
+    participant R as Rust runtime
+    participant Q as bounded batch, JNI_MAX_BATCH = 64
+    UI->>K: user action
+    K->>K: append RuntimeCommand to command batch
+    K->>B: native_poll(command batch)
+    B->>R: apply SetBeacon, UpdateConfig, StartRelay, StopRelay or QueryStatus
+    R->>R: handle(now, input) returns outputs without blocking
+    R->>Q: push RuntimeEvent items
+    B->>Q: drain up to 64 items
+    Q-->>B: NetworkSnapshot, LinkEvent, BeaconSeen, RelayPoolChange, Diagnostics
+    B-->>K: one event batch, or a typed JniError
+    K->>K: update RuntimeState
+    K-->>UI: StateFlow emits RuntimeState
+```
+
+**Diagram notes:** Each arrow pair is one crossing per poll: Kotlin sends one
+`RuntimeCommand` batch and receives one `RuntimeEvent` batch; no event crosses
+on its own. `native_poll` is called from the main Looper and never blocks; the
+Rust side only runs `handle(now, input)` with injected clock and RNG, so no
+thread is started in the core. The batch box is the bounded queue of at most
+`JNI_MAX_BATCH = 64` items; items beyond one batch wait for the next poll,
+which lld.md describes as "not an error". The bridge box is the single
+`extern "C"` surface with its `// SAFETY:` justification; the core crate stays
+free of `unsafe`. Errors return as a typed `JniError` (including
+`JNI_ERR_MEMORY`). The Compose UI reads only `RuntimeState` through the
+`StateFlow` and never reads Rust state directly. Payload bytes in any event are
+opaque. lld.md section 6 says both that producers block when the queue is full
+and that the Rust side never blocks; this diagram follows the never-blocks
+rule, and the wording in lld.md should be reconciled.
+
+---
+
+## 23. Private network join
+
+**Status: Design only**  
+Source: [lld.md](lld.md) sections 5.1, 5.2 and 5.4.
+
+```mermaid
+flowchart TD
+    A[Hog beacon with private flag heard in range] --> B[user picks the private network]
+    B --> C{credential method}
+    C -- name + password --> D[name matches admin member list]
+    C -- 10-digit number + password --> E[number compared as a hint only]
+    C -- 32-byte key --> F[key decrypts the membership grant]
+    D --> G[password verified against admin-signed grant]
+    E --> G
+    F --> H[Vent verifies admin signature on the grant]
+    G --> H
+    H -- invalid --> X[join refused, nothing transmitted]
+    H -- valid --> I[effective permissions = grant intersect presented credentials]
+    I --> J{join permitted}
+    J -- no --> X
+    J -- yes --> K[node enters the private network]
+    K --> L[credential discarded after join, never put in a packet]
+    K --> M{relay permitted}
+    M -- yes --> N[admitted to the relay pool]
+    M -- no --> O[forwards own packets only, shed from relay pool]
+```
+
+**Diagram notes:** The first box is the only network-visible step: a private
+network is not advertised, but its beacon carries the private flag and the
+random 10-digit hint when in range. The diamond `credential method` holds the
+three methods from lld.md section 5.2. In the number path, the 10-digit number
+is a hint, not an identity or authentication factor; the password is the sole
+verifier. In the key path the 32-byte key only decrypts the grant; the grant's
+authority still comes from the admin's signature. `Vent verifies admin
+signature` marks that the signature check belongs to aoIdents, not to Jan. A
+refusal transmits nothing. `effective permissions` is the intersection rule of
+lld.md section 5.3; the `join` and `relay` diamonds read that set. The
+credential is consumed at join time, so relays never see it; they see only the
+beacon header and packet metadata. lld.md does not yet say how the joiner first
+obtains the encrypted grant, so that hop is not drawn.
+
+---
+
+## 24. Admin permission grant
+
+**Status: Design only**  
+Source: [lld.md](lld.md) sections 5.3 and 4.
+
+```mermaid
+sequenceDiagram
+    participant A as Admin node
+    participant V as Vent on admin node
+    participant M as Member node
+    participant MV as Vent on member node
+    participant J as Jan relay pool on member node
+    A->>A: choose member and permissions
+    Note over A: forward, receive, relay, join, leave, admin
+    A->>V: sign membership grant with admin private key
+    V-->>A: admin-signed membership grant
+    A->>M: grant made available to member
+    M->>MV: verify admin signature
+    MV-->>M: valid or refused
+    M->>M: effective permissions = grant intersect presented credentials
+    M->>J: relay permitted?
+    J-->>M: admit to relay pool, or shed and forward own packets only
+```
+
+**Diagram notes:** The admin is the holder of an admin-signed grant that
+includes the `admin` permission. The note lists the six granular operations;
+any subset may be granted, for example `forward` without `relay` or `join`
+without `admin`. Both Vent lanes mark that signing and verification are done by
+aoIdents; Jan and the admin UI never handle key material. The arrow `grant made
+available to member` is deliberately unspecific because lld.md does not define
+the delivery channel. The member computes its effective set as the
+intersection of the grant and the credentials it presented, and Jan only reads
+the `relay` bit to decide relay-pool admission; a member without `relay` still
+forwards its own packets. Revocation is not specified in lld.md and is not
+drawn.
+
+---
+
 ## Current wiring gaps
+
 
 These gaps are documented so no diagram above is mistaken for shipped user
 behaviour:
